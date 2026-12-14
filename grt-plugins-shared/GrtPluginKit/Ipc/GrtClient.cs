@@ -49,9 +49,34 @@ public sealed record GrtCurvePoint(
     double PositionMm, double ProjectilePositionMm, double BurnedFraction,
     double PressureBar, double VelocityMps, double EnergyJoule, double TimeMs);
 
+/// <summary>A GRT colour preset as Get_ColorPreset returns it.</summary>
+public sealed record GrtColorPreset(string Name, IReadOnlyDictionary<string, string> Colors)
+{
+    /// <summary>Whether the preset is a dark one: the shipped presets by name, any other by how bright its
+    /// diagram background (else its window or bar background) is. Null when it names no usable colour.</summary>
+    public bool? IsDark
+    {
+        get
+        {
+            if (Name == "Default") return false;
+            if (Name == "DefaultDark") return true;
+            foreach (string key in new[] { "color_diagram_bg", "color_window_bg", "color_bar_bg" })
+                if (Colors.TryGetValue(key, out string? hex) && Brightness(hex) is { } b) return b < 0.5;
+            return null;
+        }
+    }
+
+    private static double? Brightness(string hex)
+    {
+        hex = hex.Trim().TrimStart('#');
+        if (hex.Length != 6 || !int.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out int rgb)) return null;
+        return (0.299 * (rgb >> 16) + 0.587 * ((rgb >> 8) & 255) + 0.114 * (rgb & 255)) / 255;
+    }
+}
+
 /// <summary>
 /// Minimal client for the GRT plugin IPC channel (plain TCP on 127.0.0.1,
-/// concatenated compact-JSON messages). Commands: Get_TabOnTop, Get_TabResults, Load_File.
+/// concatenated compact-JSON messages). Commands: Get_TabOnTop, Get_TabResults, Get_ColorPreset, Load_File.
 /// </summary>
 public sealed class GrtClient : IDisposable
 {
@@ -116,6 +141,10 @@ public sealed class GrtClient : IDisposable
 
     /// <summary>Raised (background thread) with the GRT UI language code from Event_Attached.</summary>
     public event Action<string>? Attached;
+
+    /// <summary>Raised (background thread) when the user picks another colour preset in GRT. Only sent to a
+    /// plugin whose manifest registers the event <c>ColorPresetChange</c>.</summary>
+    public event Action? ColorPresetChanged;
 
     /// <summary>Raised (on a background thread) with a human-readable log line.</summary>
     public event Action<string>? Log;
@@ -192,6 +221,7 @@ public sealed class GrtClient : IDisposable
                               : first.Value.TryGetProperty("languagecode", out var l2) ? l2.GetString() ?? "" : "";
                     Attached?.Invoke(lc);
                 }
+                else if (name == "Event_ColorPresetChange") ColorPresetChanged?.Invoke();
             }
         }
     }
@@ -260,6 +290,22 @@ public sealed class GrtClient : IDisposable
         JsonElement result = await RequestAsync(cmd, TimeSpan.FromSeconds(5));
         if (GetStatus(result) != "success")
             throw new InvalidOperationException("Load_File failed: " + GetMessage(result));
+    }
+
+    /// <summary>The colour preset GRT is showing: its name and its colours ("color_bar_bg" → "#232830").</summary>
+    public async Task<GrtColorPreset> GetColorPresetAsync()
+    {
+        JsonElement result = await RequestAsync("{\"Get_ColorPreset\":{\"ColorPresetId\":-1}}", TimeSpan.FromSeconds(3));
+        if (GetStatus(result) != "success")
+            throw new InvalidOperationException("Get_ColorPreset failed: " + GetMessage(result));
+        if (!result.TryGetProperty("values", out JsonElement v) || v.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("Get_ColorPreset: no 'values' in response");
+
+        var colors = new Dictionary<string, string>();
+        if (v.TryGetProperty("ColorValues", out JsonElement c) && c.ValueKind == JsonValueKind.Object)
+            foreach (JsonProperty p in c.EnumerateObject())
+                if (p.Value.ValueKind == JsonValueKind.String) colors[p.Name] = p.Value.GetString() ?? "";
+        return new GrtColorPreset(Str(v, "Name") ?? "", colors);
     }
 
     /// <summary>Scalar simulation results for the charge/curve currently shown in the given tab.</summary>
